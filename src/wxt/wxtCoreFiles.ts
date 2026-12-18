@@ -41,7 +41,7 @@ export const WXT_CORE_FILES: WxtFileEntry[] = [
     path: 'wxt.config.ts',
     language: 'ts',
     description:
-      'Manifeste WXT optimisé Chrome Web Store & Firefox : permissions minimales activeTab + scripting, optional_host_permissions, icônes HD et raccourcis clavier.',
+      'Manifeste WXT optimisé Chrome Web Store & Firefox : activeTab + scripting + accès hôte http(s), icônes HD et raccourcis clavier.',
     content: `import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'wxt';
 
@@ -80,10 +80,9 @@ export default defineConfig({
           'activeTab',
           'scripting',
           'contextMenus',
-          'http://localhost/*',
-          'http://127.0.0.1/*',
+          'https://*/*',
+          'http://*/*',
         ],
-        optional_permissions: ['https://*/*', 'http://*/*'],
         commands: {
           _execute_browser_action: {
             suggested_key: { default: 'Alt+L' },
@@ -115,8 +114,7 @@ export default defineConfig({
     return {
       ...shared,
       permissions: ['storage', 'activeTab', 'scripting', 'contextMenus', 'sidePanel'],
-      host_permissions: ['http://localhost/*', 'http://127.0.0.1/*'],
-      optional_host_permissions: ['https://*/*', 'http://*/*'],
+      host_permissions: ['https://*/*', 'http://*/*'],
       commands: {
         _execute_action: {
           suggested_key: { default: 'Alt+L' },

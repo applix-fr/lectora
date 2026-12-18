@@ -18,8 +18,11 @@ async function requestHostPermissionIfNeeded(baseUrl: string): Promise<void> {
       return;
     }
     const originPattern = `${parsed.protocol}//${parsed.hostname}/*`;
-    if (browser.permissions?.request) {
-      await browser.permissions.request({ origins: [originPattern] });
+    if (browser.permissions?.contains && browser.permissions.request) {
+      const granted = await browser.permissions.contains({ origins: [originPattern] });
+      if (!granted) {
+        await browser.permissions.request({ origins: [originPattern] });
+      }
     }
   } catch {
     // ignore malformed URLs before validation

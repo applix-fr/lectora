@@ -36,10 +36,9 @@ export default defineConfig({
           'activeTab',
           'scripting',
           'contextMenus',
-          'http://localhost/*',
-          'http://127.0.0.1/*',
+          'https://*/*',
+          'http://*/*',
         ],
-        optional_permissions: ['https://*/*', 'http://*/*'],
         commands: {
           _execute_browser_action: {
             suggested_key: { default: 'Alt+L' },
@@ -71,8 +70,7 @@ export default defineConfig({
     return {
       ...shared,
       permissions: ['storage', 'activeTab', 'scripting', 'contextMenus', 'sidePanel'],
-      host_permissions: ['http://localhost/*', 'http://127.0.0.1/*'],
-      optional_host_permissions: ['https://*/*', 'http://*/*'],
+      host_permissions: ['https://*/*', 'http://*/*'],
       commands: {
         _execute_action: {
           suggested_key: { default: 'Alt+L' },

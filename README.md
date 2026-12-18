@@ -47,7 +47,7 @@ Le dépôt contient deux applications :
     └── public/icon/                       # Icônes 16 / 32 / 48 / 128 px
 ```
 
-Le studio de la racine expose aussi un proxy Express (`/api/ai/*`) utilisé par le simulateur pour joindre un fournisseur distant sans problème de CORS. L'extension, elle, appelle directement les fournisseurs : permissions d'hôte `localhost` par défaut, accès `https://*` / `http://*` accordé à la demande.
+Le studio de la racine expose aussi un proxy Express (`/api/ai/*`) utilisé par le simulateur pour joindre un fournisseur distant sans problème de CORS. L'extension, elle, appelle directement les fournisseurs et dispose des permissions d'hôte `https://*` / `http://*` pour lire et traduire n'importe quelle page.
 
 ## Démarrage rapide
 
