@@ -1,0 +1,6 @@
+{
+  "name": "Lectora — Extension WXT IA",
+  "description": "Extension Chrome et Firefox développée avec WXT pour traduire, résumer et interroger vos pages web via Ollama local ou des API compatibles OpenAI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
