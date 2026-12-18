@@ -1,6 +1,8 @@
 node_modules/
 build/
 dist/
+.output/
+.wxt/
 coverage/
 .DS_Store
 *.log
