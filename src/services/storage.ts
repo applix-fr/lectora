@@ -1,6 +1,7 @@
-import type { LectoraSettings, ProviderPreset } from '../types/lectora';
+import type { AIProfile, HistoryEntry, LectoraSettings, ProviderPreset } from '../types/lectora';
 
 const STORAGE_KEY = 'lectora.settings.v1';
+const HISTORY_KEY = 'lectora.history.v1';
 
 export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
@@ -59,8 +60,30 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   },
 ];
 
+export const DEFAULT_PROFILES: AIProfile[] = [
+  {
+    id: 'ollama-local',
+    name: 'Ollama Local',
+    provider: 'ollama',
+    baseUrl: 'http://localhost:11434',
+    apiKey: '',
+    model: 'llama3.2',
+  },
+  {
+    id: 'openai-default',
+    name: 'OpenAI (API)',
+    provider: 'openai-compatible',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    model: 'gpt-4o-mini',
+    presetId: 'openai',
+  },
+];
+
 export const DEFAULT_SETTINGS: LectoraSettings = {
   activeProvider: 'ollama',
+  activeProfileId: 'ollama-local',
+  profiles: DEFAULT_PROFILES,
   ollamaBaseUrl: 'http://localhost:11434',
   ollamaModel: 'llama3.2',
   openAiBaseUrl: 'https://api.openai.com/v1',
@@ -75,12 +98,41 @@ export const DEFAULT_SETTINGS: LectoraSettings = {
   useServerProxyInSimulator: true,
 };
 
+export function syncFieldsFromProfile(settings: LectoraSettings, profile: AIProfile): LectoraSettings {
+  if (profile.provider === 'ollama') {
+    return {
+      ...settings,
+      activeProvider: 'ollama',
+      activeProfileId: profile.id,
+      ollamaBaseUrl: profile.baseUrl,
+      ollamaModel: profile.model,
+    };
+  }
+  return {
+    ...settings,
+    activeProvider: 'openai-compatible',
+    activeProfileId: profile.id,
+    openAiBaseUrl: profile.baseUrl,
+    openAiApiKey: profile.apiKey,
+    openAiModel: profile.model,
+    openAiPresetId: profile.presetId ?? settings.openAiPresetId,
+  };
+}
+
 export function loadSettings(): LectoraSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<LectoraSettings>;
-    return { ...DEFAULT_SETTINGS, ...parsed };
+    const merged: LectoraSettings = {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      profiles:
+        Array.isArray(parsed.profiles) && parsed.profiles.length > 0
+          ? parsed.profiles
+          : DEFAULT_PROFILES,
+    };
+    return merged;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -92,4 +144,41 @@ export function saveSettings(settings: LectoraSettings): void {
   } catch {
     // ignore quota errors
   }
+}
+
+export function loadHistory(): HistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as HistoryEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHistory(entries: HistoryEntry[]): void {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(entries.slice(0, 40)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function downloadMarkdownFile(title: string, url: string, body: string): void {
+  const safeSlug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gi, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+  const md = `# ${title}\n\nSource : ${url}\n\n---\n\n${body}\n`;
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = `${safeSlug || 'lectora-export'}.md`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(objectUrl);
 }

@@ -2,7 +2,7 @@ export type AIProviderType = 'ollama' | 'openai-compatible';
 
 export type ThemeMode = 'light' | 'dark';
 
-export type SidePanelTab = 'translate' | 'summarize' | 'qa';
+export type SidePanelTab = 'translate' | 'summarize' | 'qa' | 'history';
 
 export type TranslationTone = 'faithful' | 'natural' | 'simplified';
 
@@ -24,8 +24,20 @@ export interface ProviderPreset {
   hint: string;
 }
 
+export interface AIProfile {
+  id: string;
+  name: string;
+  provider: AIProviderType;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  presetId?: string;
+}
+
 export interface LectoraSettings {
   activeProvider: AIProviderType;
+  activeProfileId: string;
+  profiles: AIProfile[];
   ollamaBaseUrl: string;
   ollamaModel: string;
   openAiBaseUrl: string;
@@ -60,9 +72,21 @@ export interface ChatMessage {
   createdAt: number;
 }
 
+export interface HistoryEntry {
+  id: string;
+  kind: 'translate' | 'summarize';
+  title: string;
+  url: string;
+  language: string;
+  model: string;
+  content: string;
+  createdAt: number;
+}
+
 export interface ContextMenuTrigger {
-  action: SidePanelTab;
+  action: 'translate' | 'summarize' | 'qa';
   scope: 'selection' | 'page';
   selectionText?: string;
+  forceInlineDom?: boolean;
   timestamp: number;
 }

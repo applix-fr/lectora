@@ -94,8 +94,8 @@ export function WxtCodeInspector() {
         <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
           <pre className="overflow-x-auto rounded-lg border border-zinc-200 bg-zinc-50 p-3.5 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-[#0B0F17] dark:text-zinc-200">
             {targetBrowser === 'chrome'
-              ? `npm install\nnpm run dev       # Aperçu Chrome temps réel\nnpm run build     # Génère .output/chrome-mv3`
-              : `npm install\nnpm run dev:firefox   # Aperçu Firefox temps réel\nnpm run build:firefox # Génère .output/firefox-mv2`}
+              ? `npm install\nnpm run dev       # Aperçu Chrome temps réel\nnpm run build     # Génère .output/chrome-mv3\nnpm run zip       # Archive .zip Chrome Web Store`
+              : `npm install\nnpm run dev:firefox   # Aperçu Firefox temps réel\nnpm run build:firefox # Génère .output/firefox-mv2\nnpm run zip:firefox   # Archive .zip Firefox Add-ons`}
           </pre>
 
           <div className="flex flex-col justify-center text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">

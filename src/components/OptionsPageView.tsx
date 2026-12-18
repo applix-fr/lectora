@@ -3,18 +3,22 @@ import {
   AlertCircle,
   CheckCircle2,
   ClipboardPaste,
+  CopyPlus,
   Eye,
   EyeOff,
+  Keyboard,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Server,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { fetchAvailableModels } from '../services/aiClient';
 import { TARGET_LANGUAGES } from '../services/prompts';
-import { DEFAULT_SETTINGS, PROVIDER_PRESETS } from '../services/storage';
-import type { AIProviderType, LectoraSettings } from '../types/lectora';
+import { DEFAULT_SETTINGS, PROVIDER_PRESETS, syncFieldsFromProfile } from '../services/storage';
+import type { AIProfile, AIProviderType, LectoraSettings } from '../types/lectora';
 
 interface OptionsPageViewProps {
   settings: LectoraSettings;
@@ -36,6 +40,9 @@ export function OptionsPageView({
   }>({ type: 'idle', message: '' });
   const [savedNotice, setSavedNotice] = useState<boolean>(false);
 
+  const activeProfile =
+    draft.profiles.find((p) => p.id === draft.activeProfileId) ?? draft.profiles[0];
+
   const commitSettings = (next: LectoraSettings) => {
     setDraft(next);
     onUpdateSettings(next);
@@ -43,34 +50,130 @@ export function OptionsPageView({
     setTimeout(() => setSavedNotice(false), 2000);
   };
 
-  const handleSelectProvider = (provider: AIProviderType) => {
-    const next = { ...draft, activeProvider: provider };
+  const updateCurrentProfile = (patch: Partial<AIProfile>, autoSave = false) => {
+    const updatedProfiles = draft.profiles.map((p) =>
+      p.id === activeProfile.id ? { ...p, ...patch } : p
+    );
+    const updatedActive = updatedProfiles.find((p) => p.id === activeProfile.id)!;
+    const synced = syncFieldsFromProfile({ ...draft, profiles: updatedProfiles }, updatedActive);
+    if (autoSave) {
+      commitSettings(synced);
+    } else {
+      setDraft(synced);
+    }
+  };
+
+  const handleSelectProfile = (profileId: string) => {
+    const target = draft.profiles.find((p) => p.id === profileId);
+    if (!target) return;
+    setDiscoveredModels([]);
+    setTestingStatus({ type: 'idle', message: '' });
+    commitSettings(syncFieldsFromProfile(draft, target));
+  };
+
+  const handleCreateProfile = (provider: AIProviderType) => {
+    const newId = `profile-${Date.now()}`;
+    const newProfile: AIProfile =
+      provider === 'ollama'
+        ? {
+            id: newId,
+            name: `Ollama (${draft.profiles.length + 1})`,
+            provider: 'ollama',
+            baseUrl: 'http://localhost:11434',
+            apiKey: '',
+            model: 'llama3.2',
+          }
+        : {
+            id: newId,
+            name: `API OpenAI (${draft.profiles.length + 1})`,
+            provider: 'openai-compatible',
+            baseUrl: 'https://api.openai.com/v1',
+            apiKey: '',
+            model: 'gpt-4o-mini',
+            presetId: 'openai',
+          };
+
+    const next = syncFieldsFromProfile(
+      { ...draft, profiles: [...draft.profiles, newProfile] },
+      newProfile
+    );
     setDiscoveredModels([]);
     setTestingStatus({ type: 'idle', message: '' });
     commitSettings(next);
   };
 
+  const handleDuplicateProfile = () => {
+    const newId = `profile-${Date.now()}`;
+    const copy: AIProfile = {
+      ...activeProfile,
+      id: newId,
+      name: `${activeProfile.name} (copie)`,
+    };
+    const next = syncFieldsFromProfile({ ...draft, profiles: [...draft.profiles, copy] }, copy);
+    commitSettings(next);
+  };
+
+  const handleDeleteProfile = (profileId: string) => {
+    if (draft.profiles.length <= 1) return;
+    const remaining = draft.profiles.filter((p) => p.id !== profileId);
+    const nextActive =
+      profileId === activeProfile.id
+        ? remaining[0]
+        : remaining.find((p) => p.id === activeProfile.id) ?? remaining[0];
+    commitSettings(syncFieldsFromProfile({ ...draft, profiles: remaining }, nextActive));
+  };
+
+  const handleSelectProvider = (provider: AIProviderType) => {
+    setDiscoveredModels([]);
+    setTestingStatus({ type: 'idle', message: '' });
+    if (provider === 'ollama') {
+      updateCurrentProfile(
+        {
+          provider: 'ollama',
+          baseUrl: activeProfile.provider === 'ollama' ? activeProfile.baseUrl : 'http://localhost:11434',
+          model: activeProfile.provider === 'ollama' ? activeProfile.model : 'llama3.2',
+        },
+        true
+      );
+    } else {
+      updateCurrentProfile(
+        {
+          provider: 'openai-compatible',
+          baseUrl:
+            activeProfile.provider === 'openai-compatible'
+              ? activeProfile.baseUrl
+              : 'https://api.openai.com/v1',
+          model:
+            activeProfile.provider === 'openai-compatible' ? activeProfile.model : 'gpt-4o-mini',
+          presetId: activeProfile.presetId ?? 'openai',
+        },
+        true
+      );
+    }
+  };
+
   const handleApplyPreset = (presetId: string) => {
     const preset = PROVIDER_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
-    const next: LectoraSettings = {
-      ...draft,
-      activeProvider: 'openai-compatible',
-      openAiPresetId: preset.id,
-      openAiBaseUrl: preset.baseUrl,
-      openAiModel: preset.defaultModel || draft.openAiModel,
-    };
     setDiscoveredModels([]);
     setTestingStatus({ type: 'idle', message: '' });
-    commitSettings(next);
+    updateCurrentProfile(
+      {
+        provider: 'openai-compatible',
+        presetId: preset.id,
+        name: preset.label,
+        baseUrl: preset.baseUrl,
+        model: preset.defaultModel || activeProfile.model,
+      },
+      true
+    );
   };
 
   const handlePasteApiKey = async () => {
     try {
       const text = await navigator.clipboard.readText();
       if (text.trim()) {
-        const next = { ...draft, openAiApiKey: text.trim() };
-        commitSettings(next);
+        updateCurrentProfile({ apiKey: text.trim() }, true);
       }
     } catch {
       setTestingStatus({
@@ -83,23 +186,16 @@ export function OptionsPageView({
   const handleTestConnection = async () => {
     setTestingStatus({ type: 'loading', message: 'Connexion au fournisseur en cours…' });
     try {
-      const isOllama = draft.activeProvider === 'ollama';
       const models = await fetchAvailableModels({
-        provider: draft.activeProvider,
-        baseUrl: isOllama ? draft.ollamaBaseUrl : draft.openAiBaseUrl,
-        apiKey: isOllama ? undefined : draft.openAiApiKey,
+        provider: activeProfile.provider,
+        baseUrl: activeProfile.baseUrl,
+        apiKey: activeProfile.provider === 'ollama' ? undefined : activeProfile.apiKey,
         useServerProxy: draft.useServerProxyInSimulator,
       });
 
       setDiscoveredModels(models);
-      if (models.length > 0) {
-        const currentModel = isOllama ? draft.ollamaModel : draft.openAiModel;
-        if (!models.includes(currentModel)) {
-          const updated = isOllama
-            ? { ...draft, ollamaModel: models[0] }
-            : { ...draft, openAiModel: models[0] };
-          commitSettings(updated);
-        }
+      if (models.length > 0 && !models.includes(activeProfile.model)) {
+        updateCurrentProfile({ model: models[0] }, true);
       }
 
       setTestingStatus({
@@ -132,11 +228,11 @@ export function OptionsPageView({
             Page d’options dédiée · Onglet persistant (open_in_tab: true)
           </p>
           <h1 className="mt-1.5 font-editorial text-3xl font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
-            Fournisseurs IA et préférences
+            Profils IA, raccourcis et préférences
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
             Dans Chrome et Firefox, cette vue s’ouvre dans un onglet navigateur complet et ne se
-            ferme jamais lorsque vous changez de fenêtre pour copier votre clé API.
+            ferme jamais lorsque vous changez de fenêtre pour copier vos clés API.
           </p>
         </div>
 
@@ -159,93 +255,177 @@ export function OptionsPageView({
         </div>
       </div>
 
-      {/* Provider Mode Selector */}
+      {/* Saved AI Profiles Bar */}
       <section className="space-y-4">
-        <div>
-          <h2 className="font-editorial text-xl font-semibold text-zinc-950 dark:text-zinc-50">
-            01. Moteur d’intelligence artificielle actif
-          </h2>
-          <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-            Basculez entre une exécution 100 % locale via Ollama ou une API compatible OpenAI.
-          </p>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="font-editorial text-xl font-semibold text-zinc-950 dark:text-zinc-50">
+              01. Profils d’intelligence artificielle enregistrés
+            </h2>
+            <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
+              Créez plusieurs profils (Ollama maison, Groq, Mistral, OpenAI) et basculez-y en
+              un clic depuis le panneau latéral.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleCreateProfile('ollama')}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 whitespace-nowrap dark:border-zinc-700 dark:bg-[#111827] dark:text-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Profil Ollama</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleCreateProfile('openai-compatible')}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 whitespace-nowrap dark:border-zinc-700 dark:bg-[#111827] dark:text-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Profil API</span>
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <button
-            type="button"
-            onClick={() => handleSelectProvider('ollama')}
-            className={`rounded-xl border p-5 text-left transition-colors ${
-              draft.activeProvider === 'ollama'
-                ? 'border-blue-600 bg-blue-50/40 dark:border-blue-500 dark:bg-blue-950/25'
-                : 'border-zinc-200 bg-white hover:border-zinc-300 dark:border-zinc-800 dark:bg-[#111827] dark:hover:border-zinc-700'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
-                Ollama (Open source local)
-              </span>
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                {draft.activeProvider === 'ollama' ? 'Actif' : 'Sélectionner'}
-              </span>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-              Modèles Llama 3.2, Qwen 2.5, Mistral ou Gemma exécutés directement sur votre machine
-              sans aucune clé API.
-            </p>
-          </button>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {draft.profiles.map((profile) => {
+            const isSelected = profile.id === activeProfile.id;
+            return (
+              <div
+                key={profile.id}
+                onClick={() => handleSelectProfile(profile.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleSelectProfile(profile.id);
+                  }
+                }}
+                className={`flex cursor-pointer flex-col justify-between rounded-xl border p-4 transition-colors ${
+                  isSelected
+                    ? 'border-blue-600 bg-blue-50/40 dark:border-blue-500 dark:bg-blue-950/25'
+                    : 'border-zinc-200 bg-white hover:border-zinc-300 dark:border-zinc-800 dark:bg-[#111827] dark:hover:border-zinc-700'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+                      {profile.name}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      {profile.provider === 'ollama' ? 'Ollama local' : 'OpenAI-compatible'} ·{' '}
+                      <span className="font-mono">{profile.model || 'non défini'}</span>
+                    </p>
+                  </div>
+                  {draft.profiles.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteProfile(profile.id);
+                      }}
+                      title="Supprimer ce profil"
+                      className="rounded p-1 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
 
-          <button
-            type="button"
-            onClick={() => handleSelectProvider('openai-compatible')}
-            className={`rounded-xl border p-5 text-left transition-colors ${
-              draft.activeProvider === 'openai-compatible'
-                ? 'border-blue-600 bg-blue-50/40 dark:border-blue-500 dark:bg-blue-950/25'
-                : 'border-zinc-200 bg-white hover:border-zinc-300 dark:border-zinc-800 dark:bg-[#111827] dark:hover:border-zinc-700'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
-                API compatible OpenAI
-              </span>
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                {draft.activeProvider === 'openai-compatible' ? 'Actif' : 'Sélectionner'}
-              </span>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-              OpenAI, Groq, Mistral AI, OpenRouter, LM Studio, vLLM ou toute passerelle respectant
-              le format <code className="font-mono">/v1/chat/completions</code>.
-            </p>
-          </button>
+                <div className="mt-3 flex items-center justify-between text-[11px]">
+                  <span className="truncate font-mono text-zinc-500 dark:text-zinc-400">
+                    {profile.baseUrl}
+                  </span>
+                  <span
+                    className={`ml-2 shrink-0 font-medium ${
+                      isSelected ? 'text-blue-700 dark:text-blue-400' : 'text-zinc-400'
+                    }`}
+                  >
+                    {isSelected ? 'Actif' : 'Activer'}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </section>
 
-      {/* Active Provider Configuration */}
-      <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-[#111827]">
-        {draft.activeProvider === 'ollama' ? (
-          <div className="space-y-5">
-            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-              <div>
-                <h3 className="text-base font-semibold text-zinc-950 dark:text-zinc-50">
-                  Configuration Ollama locale
-                </h3>
-                <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                  Assurez-vous qu’Ollama accepte les requêtes d’extension via la variable{' '}
-                  <code className="font-mono">OLLAMA_ORIGINS</code>.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleTestConnection()}
-                disabled={testingStatus.type === 'loading'}
-                className="flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap dark:bg-blue-600 dark:hover:bg-blue-500"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${testingStatus.type === 'loading' ? 'animate-spin' : ''}`}
-                />
-                <span>Tester et charger les modèles</span>
-              </button>
+      {/* Active Profile Editor */}
+      <section className="space-y-5 rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-[#111827]">
+        <div className="flex flex-col justify-between gap-3 border-b border-zinc-200 pb-4 sm:flex-row sm:items-center dark:border-zinc-800">
+          <div className="flex flex-1 flex-wrap items-center gap-3">
+            <div className="min-w-[200px] flex-1">
+              <label className="mb-1 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                Nom du profil sélectionné
+              </label>
+              <input
+                type="text"
+                value={activeProfile.name}
+                onChange={(e) => updateCurrentProfile({ name: e.target.value })}
+                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm font-medium text-zinc-950 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-50"
+              />
             </div>
 
+            <div>
+              <label className="mb-1 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                Type de moteur
+              </label>
+              <div className="flex items-center gap-1 rounded-lg bg-zinc-100 p-1 dark:bg-[#0B0F17]">
+                <button
+                  type="button"
+                  onClick={() => handleSelectProvider('ollama')}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    activeProfile.provider === 'ollama'
+                      ? 'bg-white text-zinc-950 shadow-xs dark:bg-[#1A2232] dark:text-zinc-50'
+                      : 'text-zinc-600 dark:text-zinc-400'
+                  }`}
+                >
+                  Ollama local
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectProvider('openai-compatible')}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    activeProfile.provider === 'openai-compatible'
+                      ? 'bg-white text-zinc-950 shadow-xs dark:bg-[#1A2232] dark:text-zinc-50'
+                      : 'text-zinc-600 dark:text-zinc-400'
+                  }`}
+                >
+                  API OpenAI
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 self-end">
+            <button
+              type="button"
+              onClick={handleDuplicateProfile}
+              title="Dupliquer ce profil"
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            >
+              <CopyPlus className="h-3.5 w-3.5" />
+              <span>Dupliquer</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleTestConnection()}
+              disabled={testingStatus.type === 'loading'}
+              className="flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap dark:bg-blue-600 dark:hover:bg-blue-500"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${testingStatus.type === 'loading' ? 'animate-spin' : ''}`}
+              />
+              <span>Tester et charger les modèles</span>
+            </button>
+          </div>
+        </div>
+
+        {activeProfile.provider === 'ollama' ? (
+          <div className="space-y-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-zinc-700 dark:text-zinc-300">
@@ -253,8 +433,8 @@ export function OptionsPageView({
                 </label>
                 <input
                   type="url"
-                  value={draft.ollamaBaseUrl}
-                  onChange={(e) => setDraft({ ...draft, ollamaBaseUrl: e.target.value })}
+                  value={activeProfile.baseUrl}
+                  onChange={(e) => updateCurrentProfile({ baseUrl: e.target.value })}
                   placeholder="http://localhost:11434"
                   className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
                 />
@@ -264,29 +444,27 @@ export function OptionsPageView({
                 <label className="mb-1.5 block text-xs font-medium text-zinc-700 dark:text-zinc-300">
                   Modèle Ollama
                 </label>
-                <div className="flex gap-2">
-                  {discoveredModels.length > 0 ? (
-                    <select
-                      value={draft.ollamaModel}
-                      onChange={(e) => commitSettings({ ...draft, ollamaModel: e.target.value })}
-                      className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
-                    >
-                      {discoveredModels.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      value={draft.ollamaModel}
-                      onChange={(e) => setDraft({ ...draft, ollamaModel: e.target.value })}
-                      placeholder="llama3.2"
-                      className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
-                    />
-                  )}
-                </div>
+                {discoveredModels.length > 0 ? (
+                  <select
+                    value={activeProfile.model}
+                    onChange={(e) => updateCurrentProfile({ model: e.target.value }, true)}
+                    className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
+                  >
+                    {discoveredModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={activeProfile.model}
+                    onChange={(e) => updateCurrentProfile({ model: e.target.value })}
+                    placeholder="llama3.2"
+                    className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
+                  />
+                )}
               </div>
             </div>
 
@@ -300,30 +478,7 @@ export function OptionsPageView({
             </div>
           </div>
         ) : (
-          <div className="space-y-5">
-            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-              <div>
-                <h3 className="text-base font-semibold text-zinc-950 dark:text-zinc-50">
-                  Configuration API compatible OpenAI
-                </h3>
-                <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                  Sélectionnez un préréglage ou saisissez votre propre endpoint et clé d’accès.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleTestConnection()}
-                disabled={testingStatus.type === 'loading'}
-                className="flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap dark:bg-blue-600 dark:hover:bg-blue-500"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${testingStatus.type === 'loading' ? 'animate-spin' : ''}`}
-                />
-                <span>Tester et charger les modèles</span>
-              </button>
-            </div>
-
-            {/* Preset Tabs */}
+          <div className="space-y-4">
             <div className="flex flex-wrap gap-1.5">
               {PROVIDER_PRESETS.map((preset) => (
                 <button
@@ -331,7 +486,7 @@ export function OptionsPageView({
                   type="button"
                   onClick={() => handleApplyPreset(preset.id)}
                   className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    draft.openAiPresetId === preset.id
+                    activeProfile.presetId === preset.id
                       ? 'border-blue-600 bg-blue-50 text-blue-800 dark:border-blue-500 dark:bg-blue-950/40 dark:text-blue-300'
                       : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-[#1A2232] dark:text-zinc-300 dark:hover:bg-zinc-800'
                   }`}
@@ -348,8 +503,8 @@ export function OptionsPageView({
                 </label>
                 <input
                   type="url"
-                  value={draft.openAiBaseUrl}
-                  onChange={(e) => setDraft({ ...draft, openAiBaseUrl: e.target.value })}
+                  value={activeProfile.baseUrl}
+                  onChange={(e) => updateCurrentProfile({ baseUrl: e.target.value })}
                   placeholder="https://api.openai.com/v1"
                   className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
                 />
@@ -361,8 +516,8 @@ export function OptionsPageView({
                 </label>
                 {discoveredModels.length > 0 ? (
                   <select
-                    value={draft.openAiModel}
-                    onChange={(e) => commitSettings({ ...draft, openAiModel: e.target.value })}
+                    value={activeProfile.model}
+                    onChange={(e) => updateCurrentProfile({ model: e.target.value }, true)}
                     className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
                   >
                     {discoveredModels.map((m) => (
@@ -374,8 +529,8 @@ export function OptionsPageView({
                 ) : (
                   <input
                     type="text"
-                    value={draft.openAiModel}
-                    onChange={(e) => setDraft({ ...draft, openAiModel: e.target.value })}
+                    value={activeProfile.model}
+                    onChange={(e) => updateCurrentProfile({ model: e.target.value })}
                     placeholder="gpt-4o-mini"
                     className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
                   />
@@ -397,8 +552,8 @@ export function OptionsPageView({
                 <div className="relative flex-1">
                   <input
                     type={showApiKey ? 'text' : 'password'}
-                    value={draft.openAiApiKey}
-                    onChange={(e) => setDraft({ ...draft, openAiApiKey: e.target.value })}
+                    value={activeProfile.apiKey}
+                    onChange={(e) => updateCurrentProfile({ apiKey: e.target.value })}
                     placeholder="sk-..."
                     autoComplete="off"
                     className="w-full rounded-lg border border-zinc-200 bg-white py-2 pr-10 pl-3 font-mono text-xs text-zinc-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100"
@@ -426,10 +581,9 @@ export function OptionsPageView({
           </div>
         )}
 
-        {/* Connection Test Result Banner */}
         {testingStatus.type !== 'idle' && testingStatus.type !== 'loading' && (
           <div
-            className={`mt-5 flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs ${
+            className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs ${
               testingStatus.type === 'success'
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-200'
                 : 'border-red-200 bg-red-50 text-red-900 dark:border-red-900/60 dark:bg-red-950/35 dark:text-red-200'
@@ -445,10 +599,10 @@ export function OptionsPageView({
         )}
       </section>
 
-      {/* Generation & Behavior Settings */}
+      {/* Generation & Keyboard Shortcuts */}
       <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-[#111827]">
         <h3 className="text-base font-semibold text-zinc-950 dark:text-zinc-50">
-          02. Comportement éditorial et transport
+          02. Langue par défaut, comportement et raccourcis clavier
         </h3>
 
         <div className="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-2">
@@ -520,6 +674,34 @@ export function OptionsPageView({
             placeholder="Ex. : Toujours conserver les termes techniques anglais entre parenthèses."
             className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#0B0F17] dark:text-zinc-100 dark:placeholder:text-zinc-500"
           />
+        </div>
+
+        {/* Keyboard shortcuts overview */}
+        <div className="mt-5 rounded-lg border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-[#0B0F17]">
+          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+            <Keyboard className="h-4 w-4 text-blue-700 dark:text-blue-400" />
+            <span>Raccourcis clavier (Simulateur + Extension Chrome & Firefox)</span>
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-2 text-xs text-zinc-600 sm:grid-cols-3 dark:text-zinc-400">
+            <div className="flex items-center justify-between rounded-md border border-zinc-200 bg-white px-3 py-2 dark:border-zinc-800 dark:bg-[#111827]">
+              <span>Ouvrir Lectora</span>
+              <kbd className="font-mono text-[11px] font-medium text-zinc-900 dark:text-zinc-100">
+                Alt+L
+              </kbd>
+            </div>
+            <div className="flex items-center justify-between rounded-md border border-zinc-200 bg-white px-3 py-2 dark:border-zinc-800 dark:bg-[#111827]">
+              <span>Traduire en place</span>
+              <kbd className="font-mono text-[11px] font-medium text-zinc-900 dark:text-zinc-100">
+                Alt+T
+              </kbd>
+            </div>
+            <div className="flex items-center justify-between rounded-md border border-zinc-200 bg-white px-3 py-2 dark:border-zinc-800 dark:bg-[#111827]">
+              <span>Résumer la page</span>
+              <kbd className="font-mono text-[11px] font-medium text-zinc-900 dark:text-zinc-100">
+                Alt+S
+              </kbd>
+            </div>
+          </div>
         </div>
 
         <div className="mt-5 flex items-center justify-between gap-4 rounded-lg border border-zinc-200 bg-zinc-50/70 px-4 py-3 dark:border-zinc-800 dark:bg-[#0B0F17]">

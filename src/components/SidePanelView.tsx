@@ -5,7 +5,9 @@ import {
   BookOpen,
   Check,
   Copy,
+  Download,
   Eraser,
+  History,
   Languages,
   ListChecks,
   MessageSquare,
@@ -15,18 +17,24 @@ import {
   Settings,
   Square,
   Sun,
+  Trash2,
   X,
 } from 'lucide-react';
 import { getActiveProviderDetails, streamChatCompletion } from '../services/aiClient';
 import {
   TARGET_LANGUAGES,
+  buildBatchDomTranslateMessages,
   buildQaMessages,
   buildSummarizeMessages,
   buildTranslateMessages,
+  createDomBatches,
+  parseBatchDomResponse,
 } from '../services/prompts';
+import { downloadMarkdownFile, loadHistory, saveHistory } from '../services/storage';
 import type {
   ChatMessage,
   ContextMenuTrigger,
+  HistoryEntry,
   LectoraSettings,
   PageContext,
   SidePanelTab,
@@ -47,7 +55,7 @@ interface SidePanelViewProps {
   onClearSelection: () => void;
   onToggleTheme: () => void;
   onOpenOptionsTab: () => void;
-  onSwitchProviderQuick: (provider: 'ollama' | 'openai-compatible') => void;
+  onSelectProfile: (profileId: string) => void;
 }
 
 export function SidePanelView({
@@ -60,7 +68,7 @@ export function SidePanelView({
   onClearSelection,
   onToggleTheme,
   onOpenOptionsTab,
-  onSwitchProviderQuick,
+  onSelectProfile,
 }: SidePanelViewProps) {
   const [activeTab, setActiveTab] = useState<SidePanelTab>('translate');
 
@@ -72,7 +80,12 @@ export function SidePanelView({
   );
   const [translateScope, setTranslateScope] = useState<'page' | 'selection'>('page');
   const [translationOutput, setTranslationOutput] = useState<string>('');
-  const [domProgress, setDomProgress] = useState<{ done: number; total: number } | null>(null);
+  const [domProgress, setDomProgress] = useState<{
+    doneBlocks: number;
+    totalBlocks: number;
+    batchIndex: number;
+    totalBatches: number;
+  } | null>(null);
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
 
   // Summarization state
@@ -87,6 +100,10 @@ export function SidePanelView({
   const [qaMessages, setQaMessages] = useState<ChatMessage[]>([]);
   const [isAnswering, setIsAnswering] = useState<boolean>(false);
   const [qaScope, setQaScope] = useState<'page' | 'selection'>('page');
+
+  // History state
+  const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
+  const [historySearch, setHistorySearch] = useState<string>('');
 
   // Shared UX state
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -125,6 +142,25 @@ export function SidePanelView({
     qaEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [qaMessages, isAnswering]);
 
+  const recordHistory = (kind: 'translate' | 'summarize', content: string) => {
+    if (!content.trim()) return;
+    const entry: HistoryEntry = {
+      id: `h-${Date.now()}`,
+      kind,
+      title: page.title,
+      url: page.url,
+      language: targetLanguage,
+      model: activeDetails.model,
+      content: content.trim(),
+      createdAt: Date.now(),
+    };
+    setHistory((prev) => {
+      const next = [entry, ...prev].slice(0, 40);
+      saveHistory(next);
+      return next;
+    });
+  };
+
   const abortCurrent = () => {
     if (abortRef.current) {
       abortRef.current.abort();
@@ -145,10 +181,19 @@ export function SidePanelView({
     }
   };
 
-  const runTranslate = async (overrideScope?: 'page' | 'selection', overrideText?: string) => {
+  const runTranslate = async (
+    overrideScope?: 'page' | 'selection',
+    overrideText?: string,
+    forceInlineDom?: boolean
+  ) => {
     abortCurrent();
     setErrorMessage(null);
     const scope = overrideScope ?? translateScope;
+    const effectiveMode: TranslationMode = forceInlineDom ? 'inline-dom' : translationMode;
+    if (forceInlineDom) {
+      setTranslationMode('inline-dom');
+    }
+
     const textToTranslate =
       overrideText ??
       (scope === 'selection' && page.selection.trim() ? page.selection : page.content);
@@ -163,10 +208,9 @@ export function SidePanelView({
     setIsTranslating(true);
 
     try {
-      if (translationMode === 'inline-dom') {
+      if (effectiveMode === 'inline-dom') {
         if (scope === 'selection' && page.selection.trim()) {
-          setDomProgress({ done: 0, total: 1 });
-          let currentTitle = page.title;
+          setDomProgress({ doneBlocks: 0, totalBlocks: 1, batchIndex: 1, totalBatches: 1 });
           const originalSelection = page.selection.trim();
           const messages = buildTranslateMessages({
             text: originalSelection,
@@ -174,7 +218,7 @@ export function SidePanelView({
             tone: translationTone,
             customSystemPrompt: settings.customSystemPrompt,
           });
-          await streamChatCompletion({
+          const finalSelection = await streamChatCompletion({
             settings,
             messages,
             signal: controller.signal,
@@ -182,72 +226,103 @@ export function SidePanelView({
               const updatedContent = page.content.includes(originalSelection)
                 ? page.content.replace(originalSelection, translated)
                 : translated;
-              if (currentTitle === originalSelection) {
-                currentTitle = translated;
-              }
-              onApplyDomTranslation(currentTitle, updatedContent, targetLanguage);
-            },
-          });
-          setDomProgress({ done: 1, total: 1 });
-        } else {
-          const paragraphs = page.content.split(/\n\n+/).filter((p) => p.trim().length > 0);
-          const totalBlocks = 1 + paragraphs.length;
-          let workingTitle = page.title;
-          const workingParagraphs = [...paragraphs];
-          setDomProgress({ done: 0, total: totalBlocks });
-
-          // 1. Translate title directly in page HTML
-          const titleMessages = buildTranslateMessages({
-            text: page.title,
-            targetLanguage,
-            tone: translationTone,
-            customSystemPrompt: settings.customSystemPrompt,
-          });
-          workingTitle = await streamChatCompletion({
-            settings,
-            messages: titleMessages,
-            signal: controller.signal,
-            onToken: (partialTitle) => {
               onApplyDomTranslation(
-                partialTitle.trim() || page.title,
-                workingParagraphs.join('\n\n'),
+                page.title === originalSelection ? translated : page.title,
+                updatedContent,
                 targetLanguage
               );
             },
           });
-          setDomProgress({ done: 1, total: totalBlocks });
+          setDomProgress({ doneBlocks: 1, totalBlocks: 1, batchIndex: 1, totalBatches: 1 });
+          recordHistory('translate', finalSelection);
+        } else {
+          // Batched HTML translation: groups title + paragraphs into batches of <= 1800 chars / 6 blocks
+          const paragraphs = page.content.split(/\n\n+/).filter((p) => p.trim().length > 0);
+          const allBlocks = [
+            { index: 0, text: page.title },
+            ...paragraphs.map((text, idx) => ({ index: idx + 1, text })),
+          ];
+          const batches = createDomBatches(allBlocks, 1800, 6);
+          const workingTexts = allBlocks.map((b) => b.text);
+          let completedBlocks = 0;
 
-          // 2. Translate each paragraph sequentially and update page HTML live
-          for (let i = 0; i < paragraphs.length; i++) {
+          setDomProgress({
+            doneBlocks: 0,
+            totalBlocks: allBlocks.length,
+            batchIndex: 0,
+            totalBatches: batches.length,
+          });
+
+          for (let bIdx = 0; bIdx < batches.length; bIdx++) {
             if (controller.signal.aborted) break;
-            const paraMessages = buildTranslateMessages({
-              text: paragraphs[i],
+            const batch = batches[bIdx];
+            const batchMessages = buildBatchDomTranslateMessages({
+              blocks: batch,
               targetLanguage,
               tone: translationTone,
               customSystemPrompt: settings.customSystemPrompt,
             });
-            const translatedPara = await streamChatCompletion({
+
+            const rawBatchOutput = await streamChatCompletion({
               settings,
-              messages: paraMessages,
+              messages: batchMessages,
               signal: controller.signal,
-              onToken: (partialPara) => {
-                const previewParagraphs = [...workingParagraphs];
-                previewParagraphs[i] = partialPara;
-                onApplyDomTranslation(
-                  workingTitle.trim() || page.title,
-                  previewParagraphs.join('\n\n'),
-                  targetLanguage
-                );
+              onToken: (partial) => {
+                const parsedPartial = parseBatchDomResponse(partial, batch.length);
+                let changed = false;
+                parsedPartial.forEach((txt, localIdx) => {
+                  if (txt) {
+                    workingTexts[batch[localIdx].index] = txt;
+                    changed = true;
+                  }
+                });
+                if (changed) {
+                  onApplyDomTranslation(
+                    workingTexts[0],
+                    workingTexts.slice(1).join('\n\n'),
+                    targetLanguage
+                  );
+                }
               },
             });
-            workingParagraphs[i] = translatedPara.trim() || paragraphs[i];
+
+            const parsedFinal = parseBatchDomResponse(rawBatchOutput, batch.length);
+            for (let localIdx = 0; localIdx < batch.length; localIdx++) {
+              if (controller.signal.aborted) break;
+              const block = batch[localIdx];
+              let translatedBlock = parsedFinal[localIdx];
+              if (!translatedBlock) {
+                // Single-block fallback if model omitted delimiter
+                translatedBlock = await streamChatCompletion({
+                  settings,
+                  messages: buildTranslateMessages({
+                    text: block.text,
+                    targetLanguage,
+                    tone: translationTone,
+                    customSystemPrompt: settings.customSystemPrompt,
+                  }),
+                  signal: controller.signal,
+                  onToken: () => {},
+                });
+              }
+              workingTexts[block.index] = translatedBlock.trim() || block.text;
+              completedBlocks += 1;
+            }
+
             onApplyDomTranslation(
-              workingTitle.trim() || page.title,
-              workingParagraphs.join('\n\n'),
+              workingTexts[0],
+              workingTexts.slice(1).join('\n\n'),
               targetLanguage
             );
-            setDomProgress({ done: i + 2, total: totalBlocks });
+            setDomProgress({
+              doneBlocks: completedBlocks,
+              totalBlocks: allBlocks.length,
+              batchIndex: bIdx + 1,
+              totalBatches: batches.length,
+            });
           }
+
+          recordHistory('translate', `${workingTexts[0]}\n\n${workingTexts.slice(1).join('\n\n')}`);
         }
       } else {
         setDomProgress(null);
@@ -260,12 +335,13 @@ export function SidePanelView({
           customSystemPrompt: settings.customSystemPrompt,
         });
 
-        await streamChatCompletion({
+        const finalOutput = await streamChatCompletion({
           settings,
           messages,
           signal: controller.signal,
           onToken: (text) => setTranslationOutput(text),
         });
+        recordHistory('translate', finalOutput);
       }
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
@@ -306,12 +382,13 @@ export function SidePanelView({
         customSystemPrompt: settings.customSystemPrompt,
       });
 
-      await streamChatCompletion({
+      const finalSummary = await streamChatCompletion({
         settings,
         messages,
         signal: controller.signal,
         onToken: (text) => setSummaryOutput(text),
       });
+      recordHistory('summarize', finalSummary);
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
         setErrorMessage(err instanceof Error ? err.message : 'Erreur lors du résumé.');
@@ -404,7 +481,11 @@ export function SidePanelView({
 
     if (contextTrigger.action === 'translate') {
       setTranslateScope(contextTrigger.scope);
-      void runTranslate(contextTrigger.scope, contextTrigger.selectionText);
+      void runTranslate(
+        contextTrigger.scope,
+        contextTrigger.selectionText,
+        contextTrigger.forceInlineDom
+      );
     } else if (contextTrigger.action === 'summarize') {
       setSummaryScope(contextTrigger.scope);
       void runSummarize(contextTrigger.scope, contextTrigger.selectionText);
@@ -418,6 +499,16 @@ export function SidePanelView({
 
   const isBusy = isTranslating || isSummarizing || isAnswering;
   const hasSelection = page.selection.trim().length > 0;
+
+  const filteredHistory = history.filter((entry) => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      entry.title.toLowerCase().includes(q) ||
+      entry.content.toLowerCase().includes(q) ||
+      entry.language.toLowerCase().includes(q)
+    );
+  });
 
   const suggestedQuestions = [
     'Quels sont les 3 arguments principaux de cette page ?',
@@ -488,11 +579,11 @@ export function SidePanelView({
       )}
 
       {/* Navigation Tabs */}
-      <div className="grid grid-cols-3 gap-1 border-b border-zinc-200 bg-zinc-50/70 p-1.5 dark:border-zinc-800 dark:bg-[#0B0F17]/50">
+      <div className="grid grid-cols-4 gap-1 border-b border-zinc-200 bg-zinc-50/70 p-1.5 dark:border-zinc-800 dark:bg-[#0B0F17]/50">
         <button
           type="button"
           onClick={() => setActiveTab('translate')}
-          className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+          className={`flex items-center justify-center gap-1 rounded-md px-1.5 py-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
             activeTab === 'translate'
               ? 'bg-white text-zinc-950 shadow-xs ring-1 ring-zinc-200/80 dark:bg-[#1A2232] dark:text-zinc-50 dark:ring-zinc-700'
               : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
@@ -505,7 +596,7 @@ export function SidePanelView({
         <button
           type="button"
           onClick={() => setActiveTab('summarize')}
-          className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+          className={`flex items-center justify-center gap-1 rounded-md px-1.5 py-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
             activeTab === 'summarize'
               ? 'bg-white text-zinc-950 shadow-xs ring-1 ring-zinc-200/80 dark:bg-[#1A2232] dark:text-zinc-50 dark:ring-zinc-700'
               : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
@@ -518,14 +609,27 @@ export function SidePanelView({
         <button
           type="button"
           onClick={() => setActiveTab('qa')}
-          className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+          className={`flex items-center justify-center gap-1 rounded-md px-1.5 py-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
             activeTab === 'qa'
               ? 'bg-white text-zinc-950 shadow-xs ring-1 ring-zinc-200/80 dark:bg-[#1A2232] dark:text-zinc-50 dark:ring-zinc-700'
               : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
           }`}
         >
           <MessageSquare className="h-3.5 w-3.5" />
-          <span>Questions</span>
+          <span>Q&A</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('history')}
+          className={`flex items-center justify-center gap-1 rounded-md px-1.5 py-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+            activeTab === 'history'
+              ? 'bg-white text-zinc-950 shadow-xs ring-1 ring-zinc-200/80 dark:bg-[#1A2232] dark:text-zinc-50 dark:ring-zinc-700'
+              : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+          }`}
+        >
+          <History className="h-3.5 w-3.5" />
+          <span>Historique</span>
         </button>
       </div>
 
@@ -541,7 +645,7 @@ export function SidePanelView({
               onClick={onOpenOptionsTab}
               className="mt-1.5 font-medium underline underline-offset-2 hover:opacity-80"
             >
-              Vérifier le fournisseur dans l’onglet Options
+              Vérifier le profil dans l’onglet Options
             </button>
           </div>
           <button
@@ -592,7 +696,6 @@ export function SidePanelView({
               </div>
             </div>
 
-            {/* Translation Target Mode: Side Panel vs Replace directly in Page HTML */}
             <div>
               <label className="mb-1 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
                 Affichage de la traduction
@@ -650,28 +753,28 @@ export function SidePanelView({
               </div>
             )}
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               {isTranslating ? (
                 <button
                   type="button"
                   onClick={abortCurrent}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 whitespace-nowrap"
+                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-red-600 px-3 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 whitespace-nowrap"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
-                  <span>Arrêter la traduction</span>
+                  <span>Arrêter</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => void runTranslate()}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 whitespace-nowrap"
+                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-blue-700 px-3 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 whitespace-nowrap"
                 >
                   <Languages className="h-3.5 w-3.5" />
                   <span>
                     {translationMode === 'inline-dom'
                       ? translateScope === 'selection' && hasSelection
-                        ? 'Remplacer la sélection en HTML'
-                        : 'Traduire la page en place'
+                        ? 'Remplacer la sélection'
+                        : 'Traduire en place (Alt+T)'
                       : translateScope === 'selection' && hasSelection
                       ? 'Traduire la sélection'
                       : 'Traduire la page'}
@@ -680,24 +783,28 @@ export function SidePanelView({
               )}
 
               {translationMode === 'sidepanel' && translationOutput && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopy(translationOutput, 'translate')}
-                  title="Copier la traduction"
-                  className="flex h-[38px] items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  {copiedId === 'translate' ? (
-                    <>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(translationOutput, 'translate')}
+                    title="Copier"
+                    className="flex h-[38px] items-center gap-1 rounded-lg border border-zinc-200 px-2.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    {copiedId === 'translate' ? (
                       <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span>Copié</span>
-                    </>
-                  ) : (
-                    <>
+                    ) : (
                       <Copy className="h-3.5 w-3.5" />
-                      <span>Copier</span>
-                    </>
-                  )}
-                </button>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadMarkdownFile(page.title, page.url, translationOutput)}
+                    title="Exporter en Markdown (.md)"
+                    className="flex h-[38px] items-center gap-1 rounded-lg border border-zinc-200 px-2.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                  </button>
+                </>
               )}
 
               {isDomTranslated && !isTranslating && (
@@ -708,7 +815,7 @@ export function SidePanelView({
                     onRestoreDomOriginal();
                   }}
                   title="Restaurer le texte original de la page"
-                  className="flex h-[38px] items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 whitespace-nowrap dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  className="flex h-[38px] items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 whitespace-nowrap dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   <span>Original</span>
@@ -721,16 +828,19 @@ export function SidePanelView({
                 {isTranslating && domProgress ? (
                   <div className="space-y-2 text-center">
                     <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                      Remplacement du HTML en direct…
+                      Traduction HTML par lots en cours…
                     </p>
                     <p className="font-mono text-xs tabular-nums text-blue-700 dark:text-blue-400">
-                      {domProgress.done} / {domProgress.total} blocs traduits vers {targetLanguage}
+                      Lot {domProgress.batchIndex}/{domProgress.totalBatches} ·{' '}
+                      {domProgress.doneBlocks}/{domProgress.totalBlocks} blocs
                     </p>
                     <div className="mx-auto h-1.5 w-48 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
                       <div
                         className="h-full bg-blue-700 transition-all duration-150 dark:bg-blue-500"
                         style={{
-                          width: `${Math.round((domProgress.done / Math.max(1, domProgress.total)) * 100)}%`,
+                          width: `${Math.round(
+                            (domProgress.doneBlocks / Math.max(1, domProgress.totalBlocks)) * 100
+                          )}%`,
                         }}
                       />
                     </div>
@@ -738,11 +848,11 @@ export function SidePanelView({
                 ) : isDomTranslated ? (
                   <div className="space-y-2.5 text-center">
                     <p className="text-sm font-medium text-emerald-700 dark:text-emerald-400">
-                      Texte de la page remplacé en {targetLanguage}
+                      HTML de la page traduit en {targetLanguage}
                     </p>
                     <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                      Les nœuds HTML de la page ont été traduits directement sur place. Vous
-                      pouvez restaurer le document source à tout moment.
+                      Les paragraphes ont été remplacés par lots directement sur place et
+                      sauvegardés dans votre historique.
                     </p>
                     <button
                       type="button"
@@ -759,11 +869,11 @@ export function SidePanelView({
                 ) : (
                   <div className="text-center">
                     <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                      Traduction directe dans le HTML ({targetLanguage})
+                      Traduction HTML par lots ({targetLanguage})
                     </p>
                     <p className="mt-1 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-                      Remplace les titres et paragraphes directement dans la page web en conservant
-                      la mise en page d’origine.
+                      Regroupe les paragraphes pour remplacer le texte de la page web rapidement
+                      tout en préservant sa mise en page.
                     </p>
                   </div>
                 )}
@@ -853,12 +963,12 @@ export function SidePanelView({
               </div>
             )}
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               {isSummarizing ? (
                 <button
                   type="button"
                   onClick={abortCurrent}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 whitespace-nowrap"
+                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-red-600 px-3 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 whitespace-nowrap"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                   <span>Arrêter la synthèse</span>
@@ -867,36 +977,40 @@ export function SidePanelView({
                 <button
                   type="button"
                   onClick={() => void runSummarize()}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 whitespace-nowrap"
+                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-blue-700 px-3 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 whitespace-nowrap"
                 >
                   <ListChecks className="h-3.5 w-3.5" />
                   <span>
                     {summaryScope === 'selection' && hasSelection
                       ? 'Résumer la sélection'
-                      : 'Résumer la page'}
+                      : 'Résumer la page (Alt+S)'}
                   </span>
                 </button>
               )}
 
               {summaryOutput && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopy(summaryOutput, 'summarize')}
-                  title="Copier le résumé"
-                  className="flex h-[38px] items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  {copiedId === 'summarize' ? (
-                    <>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(summaryOutput, 'summarize')}
+                    title="Copier le résumé"
+                    className="flex h-[38px] items-center gap-1 rounded-lg border border-zinc-200 px-2.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    {copiedId === 'summarize' ? (
                       <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span>Copié</span>
-                    </>
-                  ) : (
-                    <>
+                    ) : (
                       <Copy className="h-3.5 w-3.5" />
-                      <span>Copier</span>
-                    </>
-                  )}
-                </button>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadMarkdownFile(page.title, page.url, summaryOutput)}
+                    title="Exporter en Markdown (.md)"
+                    className="flex h-[38px] items-center gap-1 rounded-lg border border-zinc-200 px-2.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                  </button>
+                </>
               )}
             </div>
 
@@ -1052,40 +1166,143 @@ export function SidePanelView({
             </form>
           </div>
         )}
+
+        {activeTab === 'history' && (
+          <div className="flex h-full flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <input
+                type="search"
+                value={historySearch}
+                onChange={(e) => setHistorySearch(e.target.value)}
+                placeholder="Filtrer l’historique local…"
+                className="flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#1A2232] dark:text-zinc-100"
+              />
+              {history.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHistory([]);
+                    saveHistory([]);
+                  }}
+                  title="Tout effacer"
+                  className="rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  Vider
+                </button>
+              )}
+            </div>
+
+            {filteredHistory.length === 0 ? (
+              <div className="flex flex-1 flex-col justify-center rounded-lg border border-zinc-200 bg-zinc-50/50 p-6 text-center dark:border-zinc-800 dark:bg-[#0B0F17]/60">
+                <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                  Aucun enregistrement pour le moment
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  Vos traductions et synthèses terminées sont conservées localement ici pour être
+                  relues ou exportées en Markdown.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {filteredHistory.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-lg border border-zinc-200 bg-zinc-50/50 p-3 dark:border-zinc-800 dark:bg-[#0B0F17]/60"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {item.kind === 'translate' ? 'Traduction' : 'Synthèse'} · {item.language} ·{' '}
+                          <span className="font-mono">{item.model}</span>
+                        </p>
+                        <p className="mt-0.5 truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                          {item.title}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = history.filter((h) => h.id !== item.id);
+                          setHistory(next);
+                          saveHistory(next);
+                        }}
+                        title="Supprimer"
+                        className="rounded p-1 text-zinc-400 hover:text-red-600 dark:hover:text-red-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <p className="mt-2 line-clamp-3 text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+                      {item.content}
+                    </p>
+
+                    <div className="mt-2.5 flex items-center gap-2 border-t border-zinc-200 pt-2 dark:border-zinc-800">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (item.kind === 'translate') {
+                            setTranslationMode('sidepanel');
+                            setTranslationOutput(item.content);
+                            setActiveTab('translate');
+                          } else {
+                            setSummaryOutput(item.content);
+                            setActiveTab('summarize');
+                          }
+                        }}
+                        className="text-[11px] font-medium text-blue-700 hover:underline dark:text-blue-400"
+                      >
+                        Rouvrir
+                      </button>
+                      <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">
+                        ·
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(item.content, item.id)}
+                        className="text-[11px] font-medium text-zinc-700 hover:underline dark:text-zinc-300"
+                      >
+                        {copiedId === item.id ? 'Copié' : 'Copier'}
+                      </button>
+                      <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">
+                        ·
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => downloadMarkdownFile(item.title, item.url, item.content)}
+                        className="text-[11px] font-medium text-zinc-700 hover:underline dark:text-zinc-300"
+                      >
+                        Exporter .md
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Footer Quick Provider Switch */}
+      {/* Footer Multi-Profile Quick Switcher */}
       <div className="flex items-center justify-between gap-2 border-t border-zinc-200 px-4 py-2.5 text-xs dark:border-zinc-800">
-        <div className="flex items-center gap-1 rounded-md bg-zinc-100 p-0.5 dark:bg-[#1A2232]">
-          <button
-            type="button"
-            onClick={() => onSwitchProviderQuick('ollama')}
-            className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-              settings.activeProvider === 'ollama'
-                ? 'bg-white text-zinc-950 shadow-xs dark:bg-[#111827] dark:text-zinc-50'
-                : 'text-zinc-600 dark:text-zinc-400'
-            }`}
-          >
-            Ollama
-          </button>
-          <button
-            type="button"
-            onClick={() => onSwitchProviderQuick('openai-compatible')}
-            className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-              settings.activeProvider === 'openai-compatible'
-                ? 'bg-white text-zinc-950 shadow-xs dark:bg-[#111827] dark:text-zinc-50'
-                : 'text-zinc-600 dark:text-zinc-400'
-            }`}
-          >
-            API OpenAI
-          </button>
-        </div>
+        <select
+          value={settings.activeProfileId}
+          onChange={(e) => onSelectProfile(e.target.value)}
+          aria-label="Profil IA actif"
+          className="max-w-[185px] truncate rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs font-medium text-zinc-800 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-[#1A2232] dark:text-zinc-100"
+        >
+          {settings.profiles.map((profile) => (
+            <option key={profile.id} value={profile.id}>
+              {profile.name}
+            </option>
+          ))}
+        </select>
 
         <button
           type="button"
           onClick={onOpenOptionsTab}
-          className="max-w-[165px] truncate font-mono text-[11px] text-zinc-600 hover:text-blue-700 hover:underline dark:text-zinc-400 dark:hover:text-blue-400"
-          title={`Modèle actif : ${activeDetails.model} — Cliquer pour configurer`}
+          className="max-w-[155px] truncate font-mono text-[11px] text-zinc-600 hover:text-blue-700 hover:underline dark:text-zinc-400 dark:hover:text-blue-400"
+          title={`Modèle actif : ${activeDetails.model} — Cliquer pour gérer les profils`}
         >
           {activeDetails.model}
         </button>

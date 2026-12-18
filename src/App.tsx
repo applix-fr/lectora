@@ -6,7 +6,7 @@ import { SidePanelView } from './components/SidePanelView';
 import { WxtCodeInspector } from './components/WxtCodeInspector';
 import { SAMPLE_PAGES } from './data/samplePages';
 import { getActiveProviderDetails } from './services/aiClient';
-import { loadSettings, saveSettings } from './services/storage';
+import { loadSettings, saveSettings, syncFieldsFromProfile } from './services/storage';
 import type {
   AppWorkspaceView,
   ContextMenuTrigger,
@@ -35,7 +35,6 @@ export default function App() {
       }
     : sourcePage;
 
-  // Sync theme class on <html>
   useEffect(() => {
     const root = document.documentElement;
     if (settings.theme === 'dark') {
@@ -45,6 +44,39 @@ export default function App() {
     }
   }, [settings.theme]);
 
+  // Global keyboard shortcuts mirroring Chrome/Firefox commands (Alt+L, Alt+T, Alt+S)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'l') {
+        e.preventDefault();
+        setActiveView('simulator');
+      } else if (key === 't') {
+        e.preventDefault();
+        setActiveView('simulator');
+        setContextTrigger({
+          action: 'translate',
+          scope: sourcePage.selection.trim() ? 'selection' : 'page',
+          selectionText: sourcePage.selection.trim() || undefined,
+          forceInlineDom: true,
+          timestamp: Date.now(),
+        });
+      } else if (key === 's') {
+        e.preventDefault();
+        setActiveView('simulator');
+        setContextTrigger({
+          action: 'summarize',
+          scope: sourcePage.selection.trim() ? 'selection' : 'page',
+          selectionText: sourcePage.selection.trim() || undefined,
+          timestamp: Date.now(),
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sourcePage.selection]);
+
   const handleUpdateSettings = (next: LectoraSettings) => {
     setSettings(next);
     saveSettings(next);
@@ -53,6 +85,12 @@ export default function App() {
   const handleToggleTheme = () => {
     const nextTheme = settings.theme === 'dark' ? 'light' : 'dark';
     handleUpdateSettings({ ...settings, theme: nextTheme });
+  };
+
+  const handleSelectProfile = (profileId: string) => {
+    const found = settings.profiles.find((p) => p.id === profileId);
+    if (!found) return;
+    handleUpdateSettings(syncFieldsFromProfile(settings, found));
   };
 
   const handleUpdateSelection = (selection: string) => {
@@ -77,6 +115,8 @@ export default function App() {
   };
 
   const activeDetails = getActiveProviderDetails(settings);
+  const activeProfile =
+    settings.profiles.find((p) => p.id === settings.activeProfileId) ?? settings.profiles[0];
 
   return (
     <div className="min-h-screen bg-[#FAFAF9] text-[#111827] transition-colors dark:bg-[#0B0F17] dark:text-[#F3F4F6]">
@@ -153,15 +193,19 @@ export default function App() {
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  Moteur :{' '}
+                  Profil :{' '}
                   <button
                     type="button"
                     onClick={() => setActiveView('options')}
                     className="font-mono text-zinc-800 underline decoration-zinc-300 underline-offset-2 hover:text-blue-700 dark:text-zinc-200 dark:decoration-zinc-700 dark:hover:text-blue-400"
                   >
-                    {activeDetails.provider === 'ollama' ? 'Ollama' : 'OpenAI-compatible'} /{' '}
-                    {activeDetails.model}
+                    {activeProfile?.name || activeDetails.provider} / {activeDetails.model}
                   </button>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="hidden md:inline">
+                  Raccourcis : <kbd className="font-mono">Alt+T</kbd> Traduire ·{' '}
+                  <kbd className="font-mono">Alt+S</kbd> Résumer
                 </span>
               </div>
 
@@ -216,9 +260,7 @@ export default function App() {
                 onClearSelection={() => setSourcePage((prev) => ({ ...prev, selection: '' }))}
                 onToggleTheme={handleToggleTheme}
                 onOpenOptionsTab={() => setActiveView('options')}
-                onSwitchProviderQuick={(provider) =>
-                  handleUpdateSettings({ ...settings, activeProvider: provider })
-                }
+                onSelectProfile={handleSelectProfile}
               />
             </div>
           </div>

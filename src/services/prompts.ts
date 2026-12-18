@@ -55,6 +55,95 @@ export function buildTranslateMessages(params: {
   ];
 }
 
+export interface DomBatchBlock {
+  index: number;
+  text: string;
+}
+
+export function createDomBatches<T extends { text: string }>(
+  items: T[],
+  maxChars = 1800,
+  maxBlocks = 6
+): T[][] {
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let charCount = 0;
+
+  for (const item of items) {
+    const len = item.text.length;
+    if (current.length > 0 && (current.length >= maxBlocks || charCount + len > maxChars)) {
+      batches.push(current);
+      current = [];
+      charCount = 0;
+    }
+    current.push(item);
+    charCount += len;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
+export function buildBatchDomTranslateMessages(params: {
+  blocks: DomBatchBlock[];
+  targetLanguage: string;
+  tone: TranslationTone;
+  customSystemPrompt?: string;
+}): PromptMessage[] {
+  const toneInstruction =
+    params.tone === 'faithful'
+      ? 'Traduction fidèle et précise.'
+      : params.tone === 'simplified'
+      ? 'Traduction claire, simple et directe.'
+      : 'Traduction fluide et naturelle.';
+
+  const systemParts = [
+    `Traduis chaque bloc délimité par [[[B0]]], [[[B1]]], etc. vers la langue : ${params.targetLanguage}. ${toneInstruction}`,
+    'RÈGLE STRICTE : conserve exactement les marqueurs [[[B0]]], [[[B1]]], etc. dans le même ordre, sans aucun texte avant ou après, et sans fusionner deux blocs.',
+  ];
+
+  if (params.customSystemPrompt?.trim()) {
+    systemParts.push(`Instructions supplémentaires : ${params.customSystemPrompt.trim()}`);
+  }
+
+  const userPayload = params.blocks
+    .map((b, idx) => `[[[B${idx}]]]\n${b.text}`)
+    .join('\n\n');
+
+  return [
+    { role: 'system', content: systemParts.join('\n') },
+    { role: 'user', content: userPayload },
+  ];
+}
+
+export function parseBatchDomResponse(rawText: string, expectedCount: number): Array<string | null> {
+  const results: Array<string | null> = Array.from({ length: expectedCount }, () => null);
+  const regex = /\[\[\[B(\d+)\]\]\]/g;
+  const matches: Array<{ index: number; start: number; contentStart: number }> = [];
+
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(rawText)) !== null) {
+    matches.push({
+      index: Number.parseInt(m[1], 10),
+      start: m.index,
+      contentStart: m.index + m[0].length,
+    });
+  }
+
+  for (let i = 0; i < matches.length; i++) {
+    const current = matches[i];
+    if (current.index < 0 || current.index >= expectedCount) continue;
+    const end = i + 1 < matches.length ? matches[i + 1].start : rawText.length;
+    const text = rawText.slice(current.contentStart, end).trim();
+    if (text) {
+      results[current.index] = text;
+    }
+  }
+
+  return results;
+}
+
 export function buildSummarizeMessages(params: {
   text: string;
   title: string;
